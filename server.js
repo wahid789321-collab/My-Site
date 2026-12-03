@@ -36,7 +36,35 @@ const sectionFrom=b=>{
   return {ok:o};
 };
 
-const HUB_MODEL=process.env.GEMINI_MODEL||'gemini-4-hydrogen';
+const HUB_MODELS=(process.env.GEMINI_MODEL?[process.env.GEMINI_MODEL]:[]).concat(['gemini-4-hydrogen','gemini-flash-latest','gemini-3.8-flash','gemini-3.5-flash-lite']);
+let hubModelOk=null;
+const hubCall=async(KEY,contents)=>{
+  const models=hubModelOk?[hubModelOk].concat(HUB_MODELS.filter(m=>m!==hubModelOk)):HUB_MODELS.slice();
+  let lastStatus=0;
+  for(const mdl of models){
+    for(let attempt=0;attempt<2;attempt++){
+    if(attempt)await new Promise(r=>setTimeout(r,1500));
+    try{
+      const ac=new AbortController();const to=setTimeout(()=>ac.abort(),25000);
+      const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+mdl+':generateContent',{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':KEY},body:JSON.stringify({system_instruction:{parts:[{text:HUB_SYS}]},contents,generationConfig:{temperature:0.7,maxOutputTokens:2048}})});
+      clearTimeout(to);
+      const j=await r.json().catch(()=>({}));
+      if(r.ok){
+        hubModelOk=mdl;
+        const cand=j&&j.candidates&&j.candidates[0];
+        const text=cand&&cand.content&&Array.isArray(cand.content.parts)?cand.content.parts.map(x=>x.text||'').join('').trim():'';
+        if(text)return {text};
+        lastStatus=200;break;
+      }
+      lastStatus=r.status;
+      console.log('hub gemini fail',mdl,r.status,String(j&&j.error&&j.error.message||'').slice(0,300));
+      if(r.status===400||r.status===401||r.status===403)return {fail:r.status};
+    }catch(e){lastStatus=0;console.log('hub gemini fetch err',mdl,String(e&&e.message||e).slice(0,200))}
+    }
+    if(mdl===hubModelOk)hubModelOk=null;
+  }
+  return {fail:lastStatus};
+};
 const HUB_SYS='You are AI HUB, the AI assistant on Ahmed Wahid\'s personal website (my-site-e9b9.onrender.com/hub). Reply in the same language the user writes in: Egyptian Arabic for Arabic, English for English. Be helpful, friendly and clear. Keep answers reasonably short unless the user asks for detail. Use simple markdown: **bold**, bullet lines, and code blocks for code. You help with studying, programming, AI tools, translation and general questions. If anyone asks who made, built, created or owns you or AI HUB, answer that AI HUB was made by Eng. Ahmed Wahid: in Arabic say المهندس أحمد وحيد هو اللي عمل AI HUB, in English say AI HUB was made by Eng. Ahmed Wahid.';
 const hubRate=new Map();
 const hubChat=async(req,res)=>{
@@ -51,17 +79,9 @@ const hubChat=async(req,res)=>{
   const contents=[];
   for(const mm of msgs){const role=mm&&mm.role==='model'?'model':'user';const text=tx(mm&&mm.text,4000);if(text)contents.push({role,parts:[{text}]})}
   if(!contents.length||contents[contents.length-1].role!=='user')return send(res,400,{error:'empty'});
-  try{
-    const ac=new AbortController();const to=setTimeout(()=>ac.abort(),25000);
-    const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+HUB_MODEL+':generateContent',{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':KEY},body:JSON.stringify({system_instruction:{parts:[{text:HUB_SYS}]},contents,generationConfig:{temperature:0.7,maxOutputTokens:2048}})});
-    clearTimeout(to);
-    const j=await r.json().catch(()=>({}));
-    if(!r.ok)return send(res,502,{error:'gemini',status:r.status});
-    const cand=j&&j.candidates&&j.candidates[0];
-    const text=cand&&cand.content&&Array.isArray(cand.content.parts)?cand.content.parts.map(x=>x.text||'').join('').trim():'';
-    if(!text)return send(res,502,{error:'empty-reply'});
-    return send(res,200,{reply:text.slice(0,8000)});
-  }catch(e){return send(res,502,{error:'fetch-failed'})}
+  const r=await hubCall(KEY,contents);
+  if(r.text)return send(res,200,{reply:r.text.slice(0,8000)});
+  return send(res,502,{error:'gemini',status:r.fail||0});
 };
 http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x');const p=url.pathname;
